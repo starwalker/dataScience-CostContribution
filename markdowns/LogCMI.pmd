@@ -1,0 +1,211 @@
+```{python imports, echo=False, results=False}
+import pickle
+import xgboost as xgb
+import pandas as pd
+import numpy as np
+from TextMiningMachine.splitting import TrainTestDateSplitter
+import math
+import datetime
+from TextMiningMachine.utils import generate_column_from_search
+from TextMiningMachine.plot_methods import plot_regress_corr, plot_shap,plot_shap_univar,plot_cutoff_accuracy,plot_shap_multivar,plot_classification_metrics
+import matplotlib.pyplot as plt
+from sklearn.metrics import roc_curve, auc
+from sklearn.model_selection import train_test_split
+import seaborn as sns
+import shap
+import gc
+gc.enable()
+import random
+from scipy import sparse
+from sklearn.metrics import accuracy_score
+import pylab as pl
+import sys
+
+```
+```{python data, echo=False,results = 'hidden'}
+if __name__ == '__main__':
+    ## around this point, the build_markdown code will insert in the call for the model_bundle_group and target column
+    sys.path.insert(0, 'C:\Python\PyProjects\MUHA_Cost_Contribution')
+    target_col='LogCMI'
+    model_name='LogCMI'
+    model_bundle_group_filepath = 'MUHA_Cost_Contribution_bundle.p'
+    data = pd.read_pickle('data/raw_data.p')
+    date_based_split = False
+    train_test_prop = 0.75
+
+
+    data = data[np.isfinite(data['CMI'])]
+    data[target_col] = np.log(data['CMI'])
+
+
+
+
+
+    data = data[np.isfinite(data[target_col])]
+    data = data.reset_index(drop=True)
+    if date_based_split and cut_date is not None:
+        cut_date = datetime.datetime.strptime(cut_date, "%Y-%m-%d").date()
+
+    # load transform
+    with open(model_bundle_group_filepath, 'rb') as f:
+        mgb = pickle.load(f)
+
+    mb = mgb.model_dict.get(model_name)
+
+    # transform data into features
+    features = mb.trans.transform(data)
+
+    # these are in cases where the feature set was selected using feature selection. i.e len(model_features)!=len(transform)
+    if len(mb.trans.feature_names) != len(mb.model.feature_names):
+        # iterate through each of the features in the model and find the index associated with that feature in the transform.feature_names
+        feature_inds = [mb.trans.feature_names.index(model_feature) for model_feature in mb.model.feature_names]
+        features = sparse.csc_matrix(features)
+        features = features[:,feature_inds]
+    else:
+        feature_inds = range(len(mb.trans.feature_names))
+    features.feature_names = mb.model.feature_names
+
+    if not date_based_split:
+        from sklearn.model_selection import train_test_split
+        # split the data
+        train, test, y_train, y_test = train_test_split(features, data[target_col], test_size=(1-train_test_prop), random_state=0)
+        # format the training and test sets
+        train = xgb.DMatrix(train, label=y_train, feature_names=[mb.trans.feature_names[i] for i in feature_inds])
+        test = xgb.DMatrix(test, label=y_test, feature_names=[mb.trans.feature_names[i] for i in feature_inds])
+    else:
+        # cut by date
+        from TextMiningMachine.splitting import TrainTestDateSplitter
+        import datetime
+        s = TrainTestDateSplitter()
+
+        # if the cut_date for the train/test split, it will find the date that splits the data with the specified train_test_prop
+        if cut_date==None:
+            cut_date = data[date_col].sort_values()[int(data.shape[0] * train_test_prop)]
+            print('No cut_date was specified, a cut_date of '+str(cut_date)+ 'is being used due to the proportion of training data being '+str(train_test_prop))
+        test, train, y_test, y_train = s.split(data, target_col, date_col, cut_date, features=xgb.DMatrix(features, feature_names=[mb.trans.feature_names[i] for i in feature_inds]))
+
+    preds_test = mb.model.predict(test)
+    preds_train = mb.model.predict(train)
+    y_train=train.get_label()
+    y_test = test.get_label()
+
+
+```
+
+
+## Objective to Predict LogCMI
+#### Modeling Approach
+
+This problem was modeled using gradient boosted decision trees constructed via the XGBoost package in Python. The optimal parameters for this model were found using a random and sequential search algorithm over the parameter space to find the values that optimized the objective function. All classification models are built using two objective functions, to maximize AUC and minimize misclassification log-loss, and all regression models are built using two objective functions, to maximize R^2 and RMSE.  L1 and L2 regularization grid search was used to optimize the model.
+
+#### Training/Test Split
+
+```{python, echo=False, results = 'tex'}
+print('The proportion of training/test data used in constructing the model was: '+str(int(np.round(train.num_row()/(train.num_row()+test.num_row()),2)*100))+'% / '+
+                                                                                  str(int(np.round(test.num_row()/(train.num_row()+test.num_row()),2)*100))+'%. ')
+print('The total number of rows in the dataset : '+str(test.num_row()+train.num_row())+'. ')
+print('The number of training rows : ', train.num_row(),'. ')
+print('The number of testing rows : ', test.num_row(),'. ')
+```
+
+
+#### Variables Considered
+
+The following list of variables were used to build the model.  The text columns are semi-structured and put into a bag of words model.  Categorical columns were one hot encoded.  All numeric variables were zero/median imputed when missing.
+
+```{python, variables, echo=False, width=850}
+# training variables
+for col_type in mb.trans.col_dict.keys():
+    print(col_type+': ' + str(mb.trans.col_dict.get(col_type))+'\n')
+# final number of features
+print('The total number of features included in the model were: ', str(len(mb.model.feature_names)),'.\n')
+```
+
+
+
+##### Correlation Plots
+Here we have correlation plots for both the training and test data. R-squared is a statistical measure of how close the data are to the fitted regression line, i.e. measures correlation(linearity) of the model's predictions with the true observed value.
+
+```{python, fig = True, width=450, name = 'Correlation 1',echo=False, evaluate=True}
+title='Corr. Plot of Training Data'
+plot_regress_corr(y_train, preds_train, dot_size=1,title=title)
+```
+
+```{python, fig = True, width=450, name = 'Correlations 2',echo=False, evaluate=True}
+title='Corr. Plot of Testing Data'
+plot_regress_corr(y_test, preds_test, dot_size=1,title=title)
+```
+
+
+#### Variable Importance
+The variable importance plots display the most important features by their information gain, which is a measurement that sums up how much 'information' a feature gives about the target variable. Information gain measures the reduction in entropy, or uncertainty, over each of the times that the given feature is split on.
+
+```{python, variable_importance, width=850, echo=False,results = 'hidden'}
+mb.plot_feature_importance(24)
+```
+
+
+##### SHAP Univariate Plots
+
+SHapley Additive exPlanations(SHAP) is an approach to explain the output of machine learning models. SHAP assigns a value to each feature for each prediction (i.e. feature attribution); the higher the value, the larger the feature's attribution to the specific prediction. In cases of classification, a positive SHAP value indicates that a factor increases the value of the model's prediction(risk), whereas a negative SHAP value indicates that a factor decreases the value of the model's prediction. The sum of SHAP values over all features will approximately equal the model prediction for each observation. In the following plots blue points signify negative SHAP values(values of the feature associated with reducing risk for sepsis), red points have positive SHAP values(values of the feature associated with increasing risk for sepsis), and yellow points are values for which the feature attributes little to the prediction for Sepsis.
+
+```{python shap_data, echo=False, evaluate=True, results = 'hidden'}
+if __name__ == '__main__':
+    ## generate samples for sensitivity plots( this needs to go before the importance_frame code )
+    samp_size=10000 if data.shape[0]>=10000 else data.shape[0]
+    rand_inds = np.sort(random.sample(range(data.shape[0]),samp_size))
+    features = sparse.csr_matrix(features)
+    shap_vals = mb.model.predict(xgb.DMatrix(features[rand_inds,:],feature_names=mb.model.feature_names),pred_contribs=True)
+    samp_df = pd.DataFrame(features[rand_inds,:].todense())
+    samp_df.columns=mb.model.feature_names
+```
+
+```{python, fig = True, width=400, name = 'SHAP',echo=False, evaluate=True}
+shap_feat = 'SurgicalCaseCount'
+plt.figure()
+plot_shap_univar(shap_feat, shap_vals, samp_df,feature_names = samp_df.columns)
+```
+```{python, fig = True, width=400, name = 'SHAP',echo=False, evaluate=True}
+shap_feat = 'TotalRVUs'
+plt.figure()
+plot_shap_univar(shap_feat, shap_vals, samp_df,feature_names = samp_df.columns)
+```
+```{python, fig = True, width=400, name = 'SHAP',echo=False, evaluate=True}
+shap_feat = 'WorkRVUs'
+plt.figure()
+plot_shap_univar(shap_feat, shap_vals, samp_df,feature_names = samp_df.columns)
+```
+```{python, fig = True, width=400, name = 'SHAP',echo=False, evaluate=True}
+shap_feat = 'PBServiceCount'
+plt.figure()
+plot_shap_univar(shap_feat, shap_vals, samp_df,feature_names = samp_df.columns)
+```
+```{python, fig = True, width=400, name = 'SHAP',echo=False, evaluate=True}
+shap_feat = 'NewbornFlag'
+plt.figure()
+plot_shap_univar(shap_feat, shap_vals, samp_df,feature_names = samp_df.columns)
+```
+```{python, fig = True, width=400, name = 'SHAP',echo=False, evaluate=True}
+shap_feat = 'PregnancyFlag'
+plt.figure()
+plot_shap_univar(shap_feat, shap_vals, samp_df,feature_names = samp_df.columns)
+```
+```{python, fig = True, width=400, name = 'SHAP',echo=False, evaluate=True}
+shap_feat = 'AdmittingICUFlag'
+plt.figure()
+plot_shap_univar(shap_feat, shap_vals, samp_df,feature_names = samp_df.columns)
+```
+
+##### SHAP Summary Plot Over Categorical/Text Columns
+The following plot display the effect of the top text/category values on the Model's predictions. Red data points represent when the text/column feature is observed in a patient's records, whereas the blue represents when the feature is not observed.
+```{python, fig = True,width=850, name = 'SHAP Cat/Text Summary',echo=False, evaluate=True,results = 'hidden'}
+
+# this section plots the SHAP summary plot using only categorical&text features from the important features above
+
+
+cat_text_features = ['DischargingDepartmentSpecialty.Obstetrics and Gynecology', 'DiagnosisList.age completed', 'DiagnosisList.single liveborn', 'ServiceCodePlusDescriptionList.anesth inter', 'DiagnosisList.gestational age', 'PBDepartmentSpecialty.care unknown', 'ServiceCodePlusDescriptionList.art percut shortterm', 'AdmissionType.Newborn', 'DiagnosisList.perinatal period', 'ICCEName.Mental Health', 'ServiceCodePlusDescriptionList.open heart', 'ICCEName.Cancer', 'AdmittingDepartmentSpecialty.Obstetrics', 'DiagnosisList.severe protein', 'ServiceCodePlusDescriptionList.minutes critical', 'DiagnosisList.compression brain', 'Sg2CAREFamily.Prematurity w and o Major Problems', 'ServiceCodePlusDescriptionList.bone marrow', 'DiagnosisList.end renal', 'ICCEName.Heart  and  Vascular']
+feat_inds = [mb.model.feature_names.index(cat_text_features[i]) for i in range(len(cat_text_features))]
+shap.summary_plot(shap_vals[:, feat_inds], samp_df.iloc[:, feat_inds],show=False)
+plt.subplots_adjust(left=.3, bottom=None, right=.95, top=None, wspace=None, hspace=None)
+plt.show()
+```
